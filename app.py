@@ -234,7 +234,8 @@ def start_tray(controller, window):
                 webbrowser.open(controller.panel_url)
 
         def quit_app(icon, item):
-            controller.stop_engine()
+            controller.stop_engine()      # sends bye + disconnects receivers
+            controller.server.close()
             icon.stop()
             os._exit(0)
 

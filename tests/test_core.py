@@ -106,3 +106,18 @@ class PanelApiTest(unittest.TestCase):
         finally:
             c.stop_engine()
             c.server.close()
+
+
+class DisconnectTest(unittest.TestCase):
+    def test_stop_sends_bye_and_closes(self):
+        import socket as _socket
+        server = sender.Server(0, "t", {})
+        a, b = _socket.socketpair()
+        client = sender.Client(a)
+        server.clients.append(client)
+        server.disconnect_clients()
+        data = b.recv(4096)
+        self.assertIn(b'"bye"', data)
+        self.assertEqual(server.clients, [])
+        self.assertFalse(client.alive)
+        b.close()

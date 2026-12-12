@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-iOS Speaker v1.1.0
+iOS Speaker v1.1.1
 Windows system audio (WASAPI loopback) -> LAN WebSocket -> iPad Safari.
 
 Windows:  pip install PyAudioWPatch   then   py sender.py
@@ -27,7 +27,7 @@ import urllib.parse
 
 from ui import BOARDUI_CSS, PANEL_HTML
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 FRAME_MS = 10            # audio frame duration
 MAX_QUEUE_FRAMES = 12    # drop oldest beyond ~120 ms of capture backlog
 
@@ -111,6 +111,7 @@ let streamRate = 48000, channels = 2;
 let nextTime = 0, started = false;
 let underruns = 0, dropped = 0, frames = 0, rtt = null, lastSeq = -1, lost = 0;
 let peak = 0;
+let serverEnded = false, pingTimer = null;
 
 function targetBuffer() { return $('buffer').value / 1000; }
 try {
@@ -203,13 +204,27 @@ function connect() {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'hello') { streamRate = msg.sampleRate; channels = msg.channels; }
       if (msg.type === 'pong') rtt = Math.round(performance.now() - msg.t);
+      if (msg.type === 'bye') {
+        // PC app stopped/quit: disconnect cleanly instead of reconnect-looping.
+        serverEnded = true;
+        started = false;
+        $('status').textContent = '切断（PC側が終了）';
+        $('pill').className = 'pill';
+        $('start').disabled = false;
+        $('start').textContent = '再生開始';
+        $('meter').style.width = '0%';
+        if (ctx) ctx.suspend();
+        ws.close();
+      }
     } else if (started) onAudio(ev.data);
   };
   ws.onclose = () => {
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    if (serverEnded) return;
     $('status').textContent = '再接続中…'; $('pill').className = 'pill';
     setTimeout(connect, 1000);
   };
-  setInterval(() => {
+  pingTimer = setInterval(() => {
     if (ws && ws.readyState === 1)
       ws.send(JSON.stringify({ type: 'ping', t: performance.now() }));
   }, 2000);
@@ -242,6 +257,8 @@ $('beep').onclick = async () => {
 
 $('start').onclick = async () => {
   setPlaybackSession();
+  serverEnded = false;
+  if (ctx) { try { await ctx.close(); } catch (e) {} }
   ctx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
   gain = ctx.createGain();
   gain.gain.value = $('volume').value / 100;
@@ -359,6 +376,32 @@ class Server:
             clients = list(self.clients)
         for c in clients:
             c.send(frame)
+
+    def disconnect_clients(self):
+        """Tell receivers the sender is ending, then close their sockets.
+
+        Without this the receiver page sits in its auto-reconnect loop
+        forever after the PC app stops or quits.
+        """
+        with self.lock:
+            clients = list(self.clients)
+            self.clients = []
+        bye = ws_frame(json.dumps({"type": "bye"}).encode(), opcode=0x1)
+        close = ws_frame(b"", opcode=0x8)
+        for c in clients:
+            c.send(bye)
+            c.send(close)
+            c.alive = False
+            try:
+                c.conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                c.conn.close()
+            except OSError:
+                pass
+        if clients:
+            print(f"Disconnected {len(clients)} receiver(s)")
 
     def bind(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -931,8 +974,10 @@ class Engine:
 
     def stop(self):
         self.stop_event.set()
-        if self.server is not None and self.external_server is None:
-            self.server.close()
+        if self.server is not None:
+            self.server.disconnect_clients()
+            if self.external_server is None:
+                self.server.close()
         self.server = None
         self.running = False
 
